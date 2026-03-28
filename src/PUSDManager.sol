@@ -62,11 +62,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
     event TokenAdded(address indexed token, string name, string chainNamespace, uint8 decimals);
     event TokenStatusChanged(address indexed token, TokenStatus oldStatus, TokenStatus newStatus);
     event Deposited(
-        address indexed user,
-        address indexed token,
-        uint256 tokenAmount,
-        uint256 pusdMinted,
-        uint256 surplusAmount
+        address indexed user, address indexed token, uint256 tokenAmount, uint256 pusdMinted, uint256 surplusAmount
     );
     event Redeemed(address indexed user, address indexed token, uint256 pusdBurned, uint256 tokenAmount);
     event TreasuryReserveUpdated(address indexed oldTreasury, address indexed newTreasury);
@@ -103,12 +99,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         _grantRole(UPGRADER_ROLE, admin);
     }
 
-    function addSupportedToken(
-        address token,
-        string memory name,
-        string memory chainNamespace,
-        uint8 decimals
-    ) external onlyRole(ADMIN_ROLE) {
+    function addSupportedToken(address token, string memory name, string memory chainNamespace, uint8 decimals)
+        external
+        onlyRole(ADMIN_ROLE)
+    {
         require(token != address(0), "PUSDManager: token address cannot be zero");
         require(!supportedTokens[token].exists, "PUSDManager: token already added");
         require(decimals > 0 && decimals <= 18, "PUSDManager: invalid decimals");
@@ -174,20 +168,30 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit SurplusHaircutUpdated(token, oldBps, newBps);
     }
 
+    /**
+     * @notice Internal function to sweep surplus for a single token
+     * @param token The token address to sweep surplus for
+     * @return True if surplus was swept, false if no surplus or no treasury
+     */
     function _sweepTokenSurplus(address token) internal returns (bool) {
+        // Skip if no treasury set
         if (treasuryReserve == address(0)) return false;
 
         uint256 feeAmount = accruedFees[token];
         uint256 haircutAmount = accruedHaircut[token];
         uint256 totalSurplus = feeAmount + haircutAmount;
 
+        // Skip if no surplus
         if (totalSurplus == 0) return false;
 
+        // Transfer surplus to treasury
         IERC20(token).safeTransfer(treasuryReserve, totalSurplus);
 
+        // Update swept totals
         sweptFees[token] += feeAmount;
         sweptHaircut[token] += haircutAmount;
 
+        // Reset accrued amounts
         accruedFees[token] = 0;
         accruedHaircut[token] = 0;
 
@@ -195,6 +199,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         return true;
     }
 
+    /**
+     * @notice Sweep surplus for all tokens in a single transaction
+     * @dev Loops through all tokens in tokenList and sweeps any with accumulated surplus
+     */
     function sweepAllSurplus() external onlyRole(ADMIN_ROLE) nonReentrant {
         require(treasuryReserve != address(0), "PUSDManager: treasury not set");
 
@@ -210,12 +218,11 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(sweptCount > 0, "PUSDManager: no surplus to sweep");
     }
 
-    function rebalance(
-        address tokenIn,
-        uint256 amountIn,
-        address tokenOut,
-        uint256 amountOut
-    ) external onlyRole(ADMIN_ROLE) nonReentrant {
+    function rebalance(address tokenIn, uint256 amountIn, address tokenOut, uint256 amountOut)
+        external
+        onlyRole(ADMIN_ROLE)
+        nonReentrant
+    {
         require(tokenIn != tokenOut, "PUSDManager: cannot swap same token");
         require(amountIn > 0, "PUSDManager: amountIn must be greater than 0");
         require(amountOut > 0, "PUSDManager: amountOut must be greater than 0");
@@ -228,18 +235,20 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(tokenInInfo.status != TokenStatus.REMOVED, "PUSDManager: tokenIn is removed");
         require(tokenOutInfo.status != TokenStatus.REMOVED, "PUSDManager: tokenOut is removed");
 
+        // Verify amounts are equivalent in PUSD terms (must be exact 1:1)
         uint256 pusdValueIn = _normalizeDecimalsToPUSD(amountIn, tokenInInfo.decimals);
         uint256 pusdValueOut = _normalizeDecimalsToPUSD(amountOut, tokenOutInfo.decimals);
         require(pusdValueIn == pusdValueOut, "PUSDManager: amounts must have equal PUSD value");
 
+        // Enforce invariant: cannot spend reserved surplus
         uint256 reservedSurplus = accruedFees[tokenOut] + accruedHaircut[tokenOut];
         uint256 tokenOutBalance = IERC20(tokenOut).balanceOf(address(this));
-        require(
-            tokenOutBalance >= amountOut + reservedSurplus,
-            "PUSDManager: rebalance would spend reserved surplus"
-        );
+        require(tokenOutBalance >= amountOut + reservedSurplus, "PUSDManager: rebalance would spend reserved surplus");
 
+        // Receive tokenIn from admin
         IERC20(tokenIn).safeTransferFrom(msg.sender, address(this), amountIn);
+
+        // Send tokenOut to admin
         IERC20(tokenOut).safeTransfer(msg.sender, amountOut);
 
         emit Rebalanced(tokenIn, amountIn, tokenOut, amountOut);
@@ -250,16 +259,21 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(tokenInfo.status == TokenStatus.ENABLED, "PUSDManager: token not enabled for deposits");
         require(amount > 0, "PUSDManager: amount must be greater than 0");
 
+        // Calculate surplus (haircut)
         uint256 surplusTokenAmount = (amount * tokenInfo.surplusHaircutBps) / BASIS_POINTS;
         uint256 netTokenAmount = amount - surplusTokenAmount;
 
+        // Transfer all tokens to contract (including surplus for gas efficiency)
+        // Surplus stays in contract until swept
         IERC20(token).safeTransferFrom(msg.sender, address(this), amount);
 
+        // Track accrued haircut
         if (surplusTokenAmount > 0) {
             accruedHaircut[token] += surplusTokenAmount;
             emit SurplusAccrued(token, 0, surplusTokenAmount);
         }
 
+        // Mint PUSD only for net amount (after haircut)
         uint256 pusdAmount = _normalizeDecimalsToPUSD(netTokenAmount, tokenInfo.decimals);
         pusd.mint(msg.sender, pusdAmount);
 
@@ -270,17 +284,20 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(pusdAmount > 0, "PUSDManager: amount must be greater than 0");
         require(pusd.balanceOf(msg.sender) >= pusdAmount, "PUSDManager: insufficient PUSD balance");
 
+        // Check if any token is in EMERGENCY_REDEEM status
         bool hasEmergencyTokens = _hasEmergencyTokens();
 
+        // Check if preferred asset is valid and has sufficient liquidity
         TokenInfo memory preferredInfo = supportedTokens[preferredAsset];
         bool isPreferredValid = preferredInfo.status == TokenStatus.ENABLED
-            || preferredInfo.status == TokenStatus.REDEEM_ONLY
-            || preferredInfo.status == TokenStatus.EMERGENCY_REDEEM;
+            || preferredInfo.status == TokenStatus.REDEEM_ONLY || preferredInfo.status == TokenStatus.EMERGENCY_REDEEM;
 
         if (isPreferredValid && !hasEmergencyTokens) {
             uint256 requiredAmount = _convertFromPUSD(pusdAmount, preferredInfo.decimals);
 
             if (_getAvailableLiquidity(preferredAsset) >= requiredAmount) {
+                // Preferred asset is available and no emergency tokens, use it
+                // Charge base fee + preferred fee
                 uint256 preferredFee = _calculatePreferredFee(preferredAsset);
                 uint256 totalFee = baseFee + preferredFee;
                 _executeRedeem(preferredAsset, pusdAmount, requiredAmount, true, totalFee);
@@ -288,17 +305,21 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             }
         }
 
+        // If emergency tokens exist, force proportional redemption with preferred + emergency
         if (hasEmergencyTokens && isPreferredValid) {
             _executeEmergencyRedeem(pusdAmount, preferredAsset);
             return;
         }
 
+        // Preferred asset not available or insufficient liquidity
         require(allowBasket, "PUSDManager: preferred asset unavailable and basket not allowed");
 
+        // Try basket redemption across multiple tokens
         _executeBasketRedeem(pusdAmount);
     }
 
     function _executeBasketRedeem(uint256 pusdAmount) internal {
+        // Calculate total available liquidity across all tokens (in PUSD terms)
         uint256 totalLiquidityPUSD = 0;
         uint256[] memory availableLiquidity = new uint256[](tokenCount);
 
@@ -316,8 +337,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
 
         require(totalLiquidityPUSD >= pusdAmount, "PUSDManager: insufficient total liquidity");
 
+        // Burn PUSD once upfront
         pusd.burn(msg.sender, pusdAmount);
 
+        // Distribute redemption proportionally across tokens
         uint256 remainingPUSD = pusdAmount;
 
         for (uint256 i = 0; i < tokenCount && remainingPUSD > 0; i++) {
@@ -326,8 +349,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             address token = tokenList[i];
             TokenInfo memory info = supportedTokens[token];
 
+            // Calculate this token's share (proportional to its liquidity)
             uint256 tokenSharePUSD = (pusdAmount * availableLiquidity[i]) / totalLiquidityPUSD;
 
+            // Don't exceed remaining or available
             if (tokenSharePUSD > remainingPUSD) {
                 tokenSharePUSD = remainingPUSD;
             }
@@ -343,6 +368,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             }
         }
 
+        // Handle any remaining PUSD due to rounding by allocating to the token with largest liquidity
         if (remainingPUSD > 0) {
             uint256 maxLiquidityIndex = 0;
             uint256 maxLiquidity = 0;
@@ -377,6 +403,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
     }
 
     function _executeEmergencyRedeem(uint256 pusdAmount, address preferredAsset) internal {
+        // Calculate total liquidity of preferred + emergency tokens
         uint256 totalLiquidityPUSD = 0;
         uint256[] memory availableLiquidity = new uint256[](tokenCount);
 
@@ -386,12 +413,14 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         uint256 preferredBalance = _getAvailableLiquidity(preferredAsset);
         uint256 preferredBalanceInPUSD = _normalizeDecimalsToPUSD(preferredBalance, preferredInfo.decimals);
 
-        uint256 preferredIdx = tokenIndex[preferredAsset];
-        availableLiquidity[preferredIdx] = preferredBalanceInPUSD;
+        // Track preferred asset index (safe because we verified existence)
+        uint256 preferredIndex = tokenIndex[preferredAsset];
+        availableLiquidity[preferredIndex] = preferredBalanceInPUSD;
         totalLiquidityPUSD += preferredBalanceInPUSD;
 
+        // Add all emergency tokens
         for (uint256 i = 0; i < tokenCount; i++) {
-            if (i == preferredIdx) continue;
+            if (i == preferredIndex) continue;
 
             address token = tokenList[i];
             TokenInfo memory info = supportedTokens[token];
@@ -406,8 +435,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
 
         require(totalLiquidityPUSD >= pusdAmount, "PUSDManager: insufficient liquidity for emergency redemption");
 
+        // Burn PUSD upfront
         pusd.burn(msg.sender, pusdAmount);
 
+        // Distribute proportionally across preferred + emergency tokens
         uint256 remainingPUSD = pusdAmount;
 
         for (uint256 i = 0; i < tokenCount && remainingPUSD > 0; i++) {
@@ -433,6 +464,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             }
         }
 
+        // Handle rounding remainder
         if (remainingPUSD > 0) {
             uint256 maxLiquidityIndex = 0;
             uint256 maxLiquidity = 0;
@@ -453,24 +485,24 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         }
     }
 
-    function _executeRedeem(
-        address token,
-        uint256 pusdAmount,
-        uint256 tokenAmount,
-        bool shouldBurn,
-        uint256 feeBps
-    ) internal {
+    function _executeRedeem(address token, uint256 pusdAmount, uint256 tokenAmount, bool shouldBurn, uint256 feeBps)
+        internal
+    {
         if (shouldBurn) {
             pusd.burn(msg.sender, pusdAmount);
         }
 
+        // Calculate fee and keep it in contract for gas efficiency
+        // Fees will be swept later along with surplus (if treasury is set)
         uint256 feeAmount = 0;
         if (feeBps > 0) {
             feeAmount = (tokenAmount * feeBps) / BASIS_POINTS;
+            // Track accrued fees
             accruedFees[token] += feeAmount;
             emit SurplusAccrued(token, feeAmount, 0);
         }
 
+        // Transfer only user amount (fees stay in contract)
         uint256 userAmount = tokenAmount - feeAmount;
         IERC20(token).safeTransfer(msg.sender, userAmount);
         emit Redeemed(msg.sender, token, pusdAmount, userAmount);
@@ -488,6 +520,11 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         }
     }
 
+    /**
+     * @notice Calculate available liquidity for a token (excluding reserved surplus)
+     * @param token The token address
+     * @return Available balance that can be used for redemptions
+     */
     function _getAvailableLiquidity(address token) internal view returns (uint256) {
         uint256 balance = IERC20(token).balanceOf(address(this));
         uint256 reserved = accruedFees[token] + accruedHaircut[token];
@@ -511,10 +548,12 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             return 0;
         }
 
+        // Calculate token's liquidity as percentage of total
         TokenInfo memory tokenInfo = supportedTokens[token];
         uint256 tokenBalance = _getAvailableLiquidity(token);
         uint256 tokenBalanceInPUSD = _normalizeDecimalsToPUSD(tokenBalance, tokenInfo.decimals);
 
+        // Calculate total liquidity across all non-REMOVED tokens
         uint256 totalLiquidityPUSD = 0;
         for (uint256 i = 0; i < tokenCount; i++) {
             address t = tokenList[i];
@@ -529,14 +568,23 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             return preferredFeeMax;
         }
 
+        // Calculate liquidity percentage (in basis points)
         uint256 liquidityPercentage = (tokenBalanceInPUSD * BASIS_POINTS) / totalLiquidityPUSD;
 
+        // Higher liquidity = lower fee, lower liquidity = higher fee
+        // If token has 50%+ liquidity, use min fee
+        // If token has <10% liquidity, use max fee
+        // Linear interpolation between 10% and 50%
         if (liquidityPercentage >= 5000) {
+            // >= 50%
             return preferredFeeMin;
         } else if (liquidityPercentage <= 1000) {
+            // <= 10%
             return preferredFeeMax;
         } else {
-            uint256 range = liquidityPercentage - 1000;
+            // Linear interpolation between 10% and 50%
+            // fee = max - ((liquidity% - 10%) / 40%) * (max - min)
+            uint256 range = liquidityPercentage - 1000; // 0 to 4000
             uint256 feeRange = preferredFeeMax - preferredFeeMin;
             uint256 feeReduction = (range * feeRange) / 4000;
             return preferredFeeMax - feeReduction;
@@ -554,8 +602,8 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
 
     function isTokenSupported(address token) external view returns (bool) {
         TokenStatus status = supportedTokens[token].status;
-        return status == TokenStatus.ENABLED || status == TokenStatus.REDEEM_ONLY
-            || status == TokenStatus.EMERGENCY_REDEEM;
+        return
+            status == TokenStatus.ENABLED || status == TokenStatus.REDEEM_ONLY || status == TokenStatus.EMERGENCY_REDEEM;
     }
 
     function getTokenStatus(address token) external view returns (TokenStatus) {
@@ -566,39 +614,72 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         return supportedTokens[token];
     }
 
+    /**
+     * @notice Get accrued fees for a token (not yet swept)
+     * @param token The token address
+     * @return Amount of redemption fees accumulated
+     */
     function getAccruedFees(address token) external view returns (uint256) {
         return accruedFees[token];
     }
 
+    /**
+     * @notice Get accrued haircut for a token (not yet swept)
+     * @param token The token address
+     * @return Amount of deposit haircut accumulated
+     */
     function getAccruedHaircut(address token) external view returns (uint256) {
         return accruedHaircut[token];
     }
 
+    /**
+     * @notice Get total accrued surplus (fees + haircut) for a token
+     * @param token The token address
+     * @return Total surplus that can be swept
+     */
     function getAccruedSurplus(address token) external view returns (uint256) {
         return accruedFees[token] + accruedHaircut[token];
     }
 
+    /**
+     * @notice Get total fees swept to treasury for a token
+     * @param token The token address
+     * @return Total redemption fees swept historically
+     */
     function getSweptFees(address token) external view returns (uint256) {
         return sweptFees[token];
     }
 
+    /**
+     * @notice Get total haircut swept to treasury for a token
+     * @param token The token address
+     * @return Total deposit haircut swept historically
+     */
     function getSweptHaircut(address token) external view returns (uint256) {
         return sweptHaircut[token];
     }
 
+    /**
+     * @notice Get total surplus swept to treasury for a token
+     * @param token The token address
+     * @return Total surplus (fees + haircut) swept historically
+     */
     function getTotalSwept(address token) external view returns (uint256) {
         return sweptFees[token] + sweptHaircut[token];
     }
 
+    /**
+     * @notice Get comprehensive surplus breakdown for a token
+     * @param token The token address
+     * @return accruedFee Current accrued redemption fees
+     * @return accruedHaircutAmount Current accrued deposit haircut
+     * @return sweptFee Total redemption fees swept historically
+     * @return sweptHaircutAmount Total deposit haircut swept historically
+     */
     function getSurplusBreakdown(address token)
         external
         view
-        returns (
-            uint256 accruedFee,
-            uint256 accruedHaircutAmount,
-            uint256 sweptFee,
-            uint256 sweptHaircutAmount
-        )
+        returns (uint256 accruedFee, uint256 accruedHaircutAmount, uint256 sweptFee, uint256 sweptHaircutAmount)
     {
         return (accruedFees[token], accruedHaircut[token], sweptFees[token], sweptHaircut[token]);
     }

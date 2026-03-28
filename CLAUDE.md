@@ -1,3 +1,7 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 # PUSD Stablecoin
 
 ## Project description
@@ -70,6 +74,26 @@ Holds a pool of supported stablecoins and enforces the mint/burn lifecycle:
 | `EMERGENCY_REDEEM` | no    | no               | no     | yes             |
 | `REMOVED`        | no      | no               | no     | no              |
 
+## Architecture and data flow
+
+Both contracts are deployed as UUPS proxies using `ERC1967Proxy`. The deploy pattern used in tests is the canonical pattern:
+
+```solidity
+SomeImpl impl = new SomeImpl();
+ERC1967Proxy proxy = new ERC1967Proxy(address(impl), abi.encodeCall(SomeImpl.initialize, (args)));
+SomeImpl instance = SomeImpl(address(proxy));
+```
+
+`PUSDManager` holds custody of all reserve tokens and is granted `MINTER_ROLE` + `BURNER_ROLE` on `PUSD`. It never holds PUSD itself — it mints directly to users on deposit and burns from users on redeem.
+
+**Surplus accounting** — fees (redemption) and haircut (deposit) are tracked in `accruedFees[token]` and `accruedHaircut[token]`. They sit in the contract balance but are excluded from available liquidity via `_getAvailableLiquidity()`. They are transferred to treasury only when `sweepAllSurplus()` is called.
+
+**Preferred fee** (`_calculatePreferredFee`) is dynamically priced: tokens with ≥50% of total reserve liquidity pay `preferredFeeMin`; tokens with ≤10% pay `preferredFeeMax`; linear interpolation in between.
+
+**Token list** uses a `tokenList[index] → address` mapping plus `tokenIndex[address] → index` for O(1) lookup. Tokens are never removed from the list — only their `status` changes. `tokenCount` is append-only.
+
+**Decimal handling** — `_normalizeDecimalsToPUSD` converts any token amount to 6-decimal PUSD units; `_convertFromPUSD` does the reverse. 18-decimal tokens (DAI) are downscaled on deposit and upscaled on redemption.
+
 ## Key invariants
 
 1. **Supply conservation**: `totalSupply(PUSD)` always equals the sum of available (non-surplus) stablecoin reserves normalized to 6 decimals.
@@ -78,3 +102,13 @@ Holds a pool of supported stablecoins and enforces the mint/burn lifecycle:
 4. **Preferred fee bounds**: preferred fee ∈ `[preferredFeeMin, preferredFeeMax]`; both ≤ 200 bps. Base fee ≤ 100 bps.
 5. **Haircut bounds**: `surplusHaircutBps` ≤ 4000 (40%).
 6. **Emergency isolation**: once any `EMERGENCY_REDEEM` token has liquidity, all redemptions go through `_executeEmergencyRedeem`, preventing single-asset full redemption.
+
+## Test setup
+
+Tests use `makeAddr("label")` for named actors (`admin`, `user`, `user2`, `attacker`, `treasury`). Mock tokens (`MockERC20` at `test/mocks/MockERC20.sol`) support arbitrary decimals — tests use 6-decimal USDC/USDT and 18-decimal DAI to exercise decimal normalization paths. After deploying both proxies in `setUp`, grant `MINTER_ROLE` and `BURNER_ROLE` to the manager before any deposit/redeem calls.
+
+## Compiler and dependency notes
+
+- Pinned to `solc 0.8.22`, optimizer enabled at 200 runs.
+- OZ upgradeable contracts are remapped from `lib/openzeppelin-contracts-upgradeable/contracts/`.
+- Non-upgradeable OZ utilities (e.g. `SafeERC20`, `IERC20`) are remapped from the nested `lib/openzeppelin-contracts-upgradeable/lib/openzeppelin-contracts/contracts/`.
