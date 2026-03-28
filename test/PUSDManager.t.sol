@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import "src/PUSD.sol";
 import "src/PUSDManager.sol";
+import "src/interfaces/PUSDTypes.sol";
 import "test/mocks/MockERC20.sol";
 
 contract PUSDManagerTest is Test {
@@ -108,9 +109,9 @@ contract PUSDManagerTest is Test {
         vm.prank(admin);
         manager.addSupportedToken(address(usdc), "USD Coin", "eip155:1", 6);
 
-        PUSDManager.TokenInfo memory info = manager.getTokenInfo(address(usdc));
+        PUSDTypes.TokenInfo memory info = manager.getTokenInfo(address(usdc));
         assertTrue(info.exists);
-        assertEq(uint8(info.status), uint8(PUSDManager.TokenStatus.ENABLED));
+        assertEq(uint8(info.status), uint8(PUSDTypes.TokenStatus.ENABLED));
         assertEq(info.decimals, 6);
         assertEq(info.surplusHaircutBps, 0);
         assertEq(info.name, "USD Coin");
@@ -183,10 +184,10 @@ contract PUSDManagerTest is Test {
     function test_setTokenStatus_changesStatus() public {
         vm.startPrank(admin);
         manager.addSupportedToken(address(usdc), "USD Coin", "eip155:1", 6);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REDEEM_ONLY);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REDEEM_ONLY);
         vm.stopPrank();
 
-        assertEq(uint8(manager.getTokenStatus(address(usdc))), uint8(PUSDManager.TokenStatus.REDEEM_ONLY));
+        assertEq(uint8(manager.getTokenStatus(address(usdc))), uint8(PUSDTypes.TokenStatus.REDEEM_ONLY));
     }
 
     function test_setTokenStatus_emitsEvent() public {
@@ -195,23 +196,23 @@ contract PUSDManagerTest is Test {
 
         vm.expectEmit(true, false, false, true);
         emit PUSDManager.TokenStatusChanged(
-            address(usdc), PUSDManager.TokenStatus.ENABLED, PUSDManager.TokenStatus.REMOVED
+            address(usdc), PUSDTypes.TokenStatus.ENABLED, PUSDTypes.TokenStatus.REMOVED
         );
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REMOVED);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REMOVED);
     }
 
     function test_setTokenStatus_revertsForNonexistentToken() public {
         vm.expectRevert("PUSDManager: token not added");
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REMOVED);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REMOVED);
     }
 
     function test_setTokenStatus_revertsIfStatusUnchanged() public {
         vm.startPrank(admin);
         manager.addSupportedToken(address(usdc), "USD Coin", "eip155:1", 6);
         vm.expectRevert("PUSDManager: status unchanged");
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.ENABLED);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.ENABLED);
         vm.stopPrank();
     }
 
@@ -221,13 +222,13 @@ contract PUSDManagerTest is Test {
 
         vm.expectRevert();
         vm.prank(attacker);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REMOVED);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REMOVED);
     }
 
     function test_isTokenSupported_falseForRemovedToken() public {
         vm.startPrank(admin);
         manager.addSupportedToken(address(usdc), "USD Coin", "eip155:1", 6);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REMOVED);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REMOVED);
         vm.stopPrank();
 
         assertFalse(manager.isTokenSupported(address(usdc)));
@@ -236,7 +237,7 @@ contract PUSDManagerTest is Test {
     function test_isTokenSupported_trueForRedeemOnlyToken() public {
         vm.startPrank(admin);
         manager.addSupportedToken(address(usdc), "USD Coin", "eip155:1", 6);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REDEEM_ONLY);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REDEEM_ONLY);
         vm.stopPrank();
 
         assertTrue(manager.isTokenSupported(address(usdc)));
@@ -308,7 +309,7 @@ contract PUSDManagerTest is Test {
         vm.prank(admin);
         manager.setSurplusHaircutBps(address(usdc), 100);
 
-        PUSDManager.TokenInfo memory info = manager.getTokenInfo(address(usdc));
+        PUSDTypes.TokenInfo memory info = manager.getTokenInfo(address(usdc));
         assertEq(info.surplusHaircutBps, 100);
     }
 
@@ -445,7 +446,7 @@ contract PUSDManagerTest is Test {
     function test_deposit_revertsForDisabledToken() public {
         _addUSDC();
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REDEEM_ONLY);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REDEEM_ONLY);
 
         _mintAndApprove(address(usdc), user, 100 * ONE_USDC);
 
@@ -457,7 +458,7 @@ contract PUSDManagerTest is Test {
     function test_deposit_revertsForRemovedToken() public {
         _addUSDC();
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REMOVED);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REMOVED);
 
         _mintAndApprove(address(usdc), user, 100 * ONE_USDC);
 
@@ -469,7 +470,7 @@ contract PUSDManagerTest is Test {
     function test_deposit_revertsForEmergencyToken() public {
         _addUSDC();
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.EMERGENCY_REDEEM);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.EMERGENCY_REDEEM);
 
         _mintAndApprove(address(usdc), user, 100 * ONE_USDC);
 
@@ -634,7 +635,7 @@ contract PUSDManagerTest is Test {
 
         // User has 200 PUSD, set USDC to redeem only so basket is forced
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REDEEM_ONLY);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REDEEM_ONLY);
 
         // Redeem 200 PUSD via basket (both tokens available)
         vm.prank(user);
@@ -660,7 +661,7 @@ contract PUSDManagerTest is Test {
         pusd.mint(user, 5000 * ONE_USDC);
 
         vm.prank(admin);
-        manager.setTokenStatus(address(usdc), PUSDManager.TokenStatus.REDEEM_ONLY);
+        manager.setTokenStatus(address(usdc), PUSDTypes.TokenStatus.REDEEM_ONLY);
 
         vm.expectRevert("PUSDManager: insufficient total liquidity");
         vm.prank(user);
@@ -693,7 +694,7 @@ contract PUSDManagerTest is Test {
 
         // Set USDT to emergency (draining it)
         vm.prank(admin);
-        manager.setTokenStatus(address(usdt), PUSDManager.TokenStatus.EMERGENCY_REDEEM);
+        manager.setTokenStatus(address(usdt), PUSDTypes.TokenStatus.EMERGENCY_REDEEM);
 
         // User redeems: should get proportional amount from preferred (USDC) + emergency (USDT)
         vm.prank(user);

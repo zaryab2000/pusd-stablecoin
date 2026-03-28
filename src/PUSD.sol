@@ -5,18 +5,28 @@ import "@openzeppelin/contracts-upgradeable/token/ERC20/ERC20Upgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
+import "./interfaces/IPUSD.sol";
 
 /**
  * @title PUSD
  * @dev Push USD (PUSD) - A pegged USD stablecoin that pools liquidity from USDT, USDC and other trusted stablecoins across all chains
  * @notice This is an upgradeable ERC20 token with mint and burn functionality tied to the protocol
  */
-contract PUSD is Initializable, ERC20Upgradeable, AccessControlUpgradeable, UUPSUpgradeable {
+contract PUSD is IPUSD, Initializable, ERC20Upgradeable, AccessControlUpgradeable, UUPSUpgradeable {
     bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
     bytes32 public constant BURNER_ROLE = keccak256("BURNER_ROLE");
     bytes32 public constant UPGRADER_ROLE = keccak256("UPGRADER_ROLE");
 
+    /// @notice Emitted when new PUSD is minted
+    /// @param to Recipient of the minted tokens
+    /// @param amount Number of PUSD tokens minted (6 decimals)
+    /// @param minter Address that called mint (must hold MINTER_ROLE)
     event Minted(address indexed to, uint256 amount, address indexed minter);
+
+    /// @notice Emitted when PUSD is burned
+    /// @param from Address whose tokens were burned
+    /// @param amount Number of PUSD tokens burned (6 decimals)
+    /// @param burner Address that called burn (must hold BURNER_ROLE)
     event Burned(address indexed from, uint256 amount, address indexed burner);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
@@ -24,6 +34,7 @@ contract PUSD is Initializable, ERC20Upgradeable, AccessControlUpgradeable, UUPS
         _disableInitializers();
     }
 
+    /// @inheritdoc IPUSD
     function initialize(address admin) public initializer {
         __ERC20_init("Push USD", "PUSD");
         __AccessControl_init();
@@ -32,10 +43,12 @@ contract PUSD is Initializable, ERC20Upgradeable, AccessControlUpgradeable, UUPS
         _grantRole(UPGRADER_ROLE, admin);
     }
 
-    function decimals() public view virtual override returns (uint8) {
+    /// @inheritdoc IPUSD
+    function decimals() public view virtual override(ERC20Upgradeable, IPUSD) returns (uint8) {
         return 6;
     }
 
+    /// @inheritdoc IPUSD
     function mint(address to, uint256 amount) external onlyRole(MINTER_ROLE) {
         require(to != address(0), "PUSD: mint to zero address");
         require(amount > 0, "PUSD: mint amount must be greater than 0");
@@ -44,6 +57,7 @@ contract PUSD is Initializable, ERC20Upgradeable, AccessControlUpgradeable, UUPS
         emit Minted(to, amount, msg.sender);
     }
 
+    /// @inheritdoc IPUSD
     function burn(address from, uint256 amount) external onlyRole(BURNER_ROLE) {
         require(from != address(0), "PUSD: burn from zero address");
         require(amount > 0, "PUSD: burn amount must be greater than 0");

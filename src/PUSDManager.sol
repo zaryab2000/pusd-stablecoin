@@ -7,14 +7,17 @@ import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "./PUSD.sol";
+import "./interfaces/IPUSDManager.sol";
+import "./interfaces/PUSDTypes.sol";
 
 /**
  * @title PUSDManager
  * @dev Manages deposits and withdrawals of stablecoins (USDT, USDC) from various chains
  * @notice Users can deposit supported stablecoins to mint PUSD and redeem PUSD to withdraw stablecoins
  */
-contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable {
+contract PUSDManager is IPUSDManager, Initializable, AccessControlUpgradeable, UUPSUpgradeable {
     using SafeERC20 for IERC20;
+    using PUSDTypes for PUSDTypes.TokenStatus;
 
     bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
     bytes32 public constant UPGRADER_ROLE = keccak256("UPGRADER_ROLE");
@@ -23,23 +26,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
 
     uint256 private _status;
 
-    enum TokenStatus {
-        REMOVED, // Token completely removed - cannot deposit or redeem
-        ENABLED, // Can deposit and can redeem as preferred and as basket leg
-        REDEEM_ONLY, // Cannot deposit, but can still be used in basket/redemptions
-        EMERGENCY_REDEEM // Cannot deposit, forces proportional redemption to drain this token
-    }
-
-    struct TokenInfo {
-        bool exists;
-        TokenStatus status;
-        uint8 decimals;
-        uint16 surplusHaircutBps; // 0..4000, haircut on deposit minting (max 40%)
-        string name;
-        string chainNamespace;
-    }
-
-    mapping(address => TokenInfo) public supportedTokens;
+    mapping(address => PUSDTypes.TokenInfo) public supportedTokens;
     mapping(uint256 => address) public tokenList;
     mapping(address => uint256) private tokenIndex;
     uint256 public tokenCount;
@@ -59,18 +46,79 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
     uint256 private constant _ENTERED = 2;
     uint256 private constant BASIS_POINTS = 10000; // 100% = 10000 basis points
 
+    /// @notice Emitted when a new reserve token is registered
+    /// @param token ERC-20 token address
+    /// @param name Human-readable token name
+    /// @param chainNamespace Origin chain namespace identifier
+    /// @param decimals Native decimals of the token
     event TokenAdded(address indexed token, string name, string chainNamespace, uint8 decimals);
-    event TokenStatusChanged(address indexed token, TokenStatus oldStatus, TokenStatus newStatus);
+
+    /// @notice Emitted when a token's lifecycle status changes
+    /// @param token ERC-20 token address
+    /// @param oldStatus Previous TokenStatus value
+    /// @param newStatus New TokenStatus value
+    event TokenStatusChanged(
+        address indexed token, PUSDTypes.TokenStatus oldStatus, PUSDTypes.TokenStatus newStatus
+    );
+
+    /// @notice Emitted on a successful deposit
+    /// @param user Depositor address
+    /// @param token Reserve token deposited
+    /// @param tokenAmount Raw token amount deposited (in token's native decimals)
+    /// @param pusdMinted Net PUSD minted to the user after haircut
+    /// @param surplusAmount Haircut amount retained in the contract as surplus
     event Deposited(
         address indexed user, address indexed token, uint256 tokenAmount, uint256 pusdMinted, uint256 surplusAmount
     );
+
+    /// @notice Emitted each time reserve tokens are transferred to a user during redemption
+    /// @param user Redeemer address
+    /// @param token Reserve token sent to the user
+    /// @param pusdBurned PUSD amount burned for this leg of the redemption
+    /// @param tokenAmount Net token amount received by the user after fees
     event Redeemed(address indexed user, address indexed token, uint256 pusdBurned, uint256 tokenAmount);
+
+    /// @notice Emitted when the treasury reserve address is updated
+    /// @param oldTreasury Previous treasury address
+    /// @param newTreasury New treasury address
     event TreasuryReserveUpdated(address indexed oldTreasury, address indexed newTreasury);
+
+    /// @notice Emitted when the base redemption fee is updated
+    /// @param oldFee Previous base fee in basis points
+    /// @param newFee New base fee in basis points
     event BaseFeeUpdated(uint256 oldFee, uint256 newFee);
+
+    /// @notice Emitted when the preferred-asset fee range is updated
+    /// @param oldMin Previous minimum preferred fee in basis points
+    /// @param oldMax Previous maximum preferred fee in basis points
+    /// @param newMin New minimum preferred fee in basis points
+    /// @param newMax New maximum preferred fee in basis points
     event PreferredFeeRangeUpdated(uint256 oldMin, uint256 oldMax, uint256 newMin, uint256 newMax);
+
+    /// @notice Emitted when an admin rebalances the reserve pool
+    /// @param tokenIn Token received by the contract
+    /// @param amountIn Amount of tokenIn received
+    /// @param tokenOut Token sent out by the contract
+    /// @param amountOut Amount of tokenOut sent
     event Rebalanced(address indexed tokenIn, uint256 amountIn, address indexed tokenOut, uint256 amountOut);
+
+    /// @notice Emitted when a token's deposit haircut rate is updated
+    /// @param token Reserve token address
+    /// @param oldBps Previous haircut in basis points
+    /// @param newBps New haircut in basis points
     event SurplusHaircutUpdated(address indexed token, uint256 oldBps, uint256 newBps);
+
+    /// @notice Emitted when fees or haircut surplus accrues in the contract
+    /// @param token Reserve token address
+    /// @param feeDelta Redemption fee amount added (0 if this is a haircut accrual)
+    /// @param haircutDelta Haircut amount added (0 if this is a fee accrual)
     event SurplusAccrued(address indexed token, uint256 feeDelta, uint256 haircutDelta);
+
+    /// @notice Emitted when accrued surplus is swept to the treasury
+    /// @param token Reserve token address
+    /// @param treasury Destination treasury address
+    /// @param feeSwept Redemption fee amount transferred
+    /// @param haircutSwept Haircut amount transferred
     event SurplusSwept(address indexed token, address indexed treasury, uint256 feeSwept, uint256 haircutSwept);
 
     modifier nonReentrant() {
@@ -85,6 +133,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         _disableInitializers();
     }
 
+    /// @inheritdoc IPUSDManager
     function initialize(address _pusd, address admin) public initializer {
         __AccessControl_init();
 
@@ -99,6 +148,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         _grantRole(UPGRADER_ROLE, admin);
     }
 
+    /// @inheritdoc IPUSDManager
     function addSupportedToken(address token, string memory name, string memory chainNamespace, uint8 decimals)
         external
         onlyRole(ADMIN_ROLE)
@@ -107,9 +157,9 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(!supportedTokens[token].exists, "PUSDManager: token already added");
         require(decimals > 0 && decimals <= 18, "PUSDManager: invalid decimals");
 
-        supportedTokens[token] = TokenInfo({
+        supportedTokens[token] = PUSDTypes.TokenInfo({
             exists: true,
-            status: TokenStatus.ENABLED,
+            status: PUSDTypes.TokenStatus.ENABLED,
             decimals: decimals,
             surplusHaircutBps: 0, // Default: no haircut
             name: name,
@@ -123,17 +173,19 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit TokenAdded(token, name, chainNamespace, decimals);
     }
 
-    function setTokenStatus(address token, TokenStatus newStatus) external onlyRole(ADMIN_ROLE) {
-        TokenInfo storage tokenInfo = supportedTokens[token];
+    /// @inheritdoc IPUSDManager
+    function setTokenStatus(address token, PUSDTypes.TokenStatus newStatus) external onlyRole(ADMIN_ROLE) {
+        PUSDTypes.TokenInfo storage tokenInfo = supportedTokens[token];
         require(tokenInfo.exists, "PUSDManager: token not added");
 
-        TokenStatus oldStatus = tokenInfo.status;
+        PUSDTypes.TokenStatus oldStatus = tokenInfo.status;
         require(oldStatus != newStatus, "PUSDManager: status unchanged");
 
         tokenInfo.status = newStatus;
         emit TokenStatusChanged(token, oldStatus, newStatus);
     }
 
+    /// @inheritdoc IPUSDManager
     function setTreasuryReserve(address newTreasuryReserve) external onlyRole(ADMIN_ROLE) {
         require(newTreasuryReserve != address(0), "PUSDManager: treasury reserve cannot be zero address");
         address oldTreasury = treasuryReserve;
@@ -141,6 +193,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit TreasuryReserveUpdated(oldTreasury, newTreasuryReserve);
     }
 
+    /// @inheritdoc IPUSDManager
     function setBaseFee(uint256 newBaseFee) external onlyRole(ADMIN_ROLE) {
         require(newBaseFee <= 100, "PUSDManager: base fee too high"); // Max 1%
         uint256 oldFee = baseFee;
@@ -148,6 +201,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit BaseFeeUpdated(oldFee, newBaseFee);
     }
 
+    /// @inheritdoc IPUSDManager
     function setPreferredFeeRange(uint256 newMin, uint256 newMax) external onlyRole(ADMIN_ROLE) {
         require(newMin <= newMax, "PUSDManager: min must be <= max");
         require(newMax <= 200, "PUSDManager: max fee too high"); // Max 2%
@@ -158,8 +212,9 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit PreferredFeeRangeUpdated(oldMin, oldMax, newMin, newMax);
     }
 
+    /// @inheritdoc IPUSDManager
     function setSurplusHaircutBps(address token, uint16 newBps) external onlyRole(ADMIN_ROLE) {
-        TokenInfo storage tokenInfo = supportedTokens[token];
+        PUSDTypes.TokenInfo storage tokenInfo = supportedTokens[token];
         require(tokenInfo.exists, "PUSDManager: token not added");
         require(newBps <= 4000, "PUSDManager: haircut too high"); // Max 40%
 
@@ -199,10 +254,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         return true;
     }
 
-    /**
-     * @notice Sweep surplus for all tokens in a single transaction
-     * @dev Loops through all tokens in tokenList and sweeps any with accumulated surplus
-     */
+    /// @inheritdoc IPUSDManager
     function sweepAllSurplus() external onlyRole(ADMIN_ROLE) nonReentrant {
         require(treasuryReserve != address(0), "PUSDManager: treasury not set");
 
@@ -218,6 +270,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(sweptCount > 0, "PUSDManager: no surplus to sweep");
     }
 
+    /// @inheritdoc IPUSDManager
     function rebalance(address tokenIn, uint256 amountIn, address tokenOut, uint256 amountOut)
         external
         onlyRole(ADMIN_ROLE)
@@ -227,13 +280,13 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         require(amountIn > 0, "PUSDManager: amountIn must be greater than 0");
         require(amountOut > 0, "PUSDManager: amountOut must be greater than 0");
 
-        TokenInfo memory tokenInInfo = supportedTokens[tokenIn];
-        TokenInfo memory tokenOutInfo = supportedTokens[tokenOut];
+        PUSDTypes.TokenInfo memory tokenInInfo = supportedTokens[tokenIn];
+        PUSDTypes.TokenInfo memory tokenOutInfo = supportedTokens[tokenOut];
 
         require(tokenInInfo.exists, "PUSDManager: tokenIn not added");
         require(tokenOutInfo.exists, "PUSDManager: tokenOut not added");
-        require(tokenInInfo.status != TokenStatus.REMOVED, "PUSDManager: tokenIn is removed");
-        require(tokenOutInfo.status != TokenStatus.REMOVED, "PUSDManager: tokenOut is removed");
+        require(tokenInInfo.status != PUSDTypes.TokenStatus.REMOVED, "PUSDManager: tokenIn is removed");
+        require(tokenOutInfo.status != PUSDTypes.TokenStatus.REMOVED, "PUSDManager: tokenOut is removed");
 
         // Verify amounts are equivalent in PUSD terms (must be exact 1:1)
         uint256 pusdValueIn = _normalizeDecimalsToPUSD(amountIn, tokenInInfo.decimals);
@@ -254,9 +307,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit Rebalanced(tokenIn, amountIn, tokenOut, amountOut);
     }
 
+    /// @inheritdoc IPUSDManager
     function deposit(address token, uint256 amount) external nonReentrant {
-        TokenInfo memory tokenInfo = supportedTokens[token];
-        require(tokenInfo.status == TokenStatus.ENABLED, "PUSDManager: token not enabled for deposits");
+        PUSDTypes.TokenInfo memory tokenInfo = supportedTokens[token];
+        require(tokenInfo.status == PUSDTypes.TokenStatus.ENABLED, "PUSDManager: token not enabled for deposits");
         require(amount > 0, "PUSDManager: amount must be greater than 0");
 
         // Calculate surplus (haircut)
@@ -280,6 +334,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         emit Deposited(msg.sender, token, amount, pusdAmount, surplusTokenAmount);
     }
 
+    /// @inheritdoc IPUSDManager
     function redeem(uint256 pusdAmount, address preferredAsset, bool allowBasket) external nonReentrant {
         require(pusdAmount > 0, "PUSDManager: amount must be greater than 0");
         require(pusd.balanceOf(msg.sender) >= pusdAmount, "PUSDManager: insufficient PUSD balance");
@@ -288,9 +343,10 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         bool hasEmergencyTokens = _hasEmergencyTokens();
 
         // Check if preferred asset is valid and has sufficient liquidity
-        TokenInfo memory preferredInfo = supportedTokens[preferredAsset];
-        bool isPreferredValid = preferredInfo.status == TokenStatus.ENABLED
-            || preferredInfo.status == TokenStatus.REDEEM_ONLY || preferredInfo.status == TokenStatus.EMERGENCY_REDEEM;
+        PUSDTypes.TokenInfo memory preferredInfo = supportedTokens[preferredAsset];
+        bool isPreferredValid = preferredInfo.status == PUSDTypes.TokenStatus.ENABLED
+            || preferredInfo.status == PUSDTypes.TokenStatus.REDEEM_ONLY
+            || preferredInfo.status == PUSDTypes.TokenStatus.EMERGENCY_REDEEM;
 
         if (isPreferredValid && !hasEmergencyTokens) {
             uint256 requiredAmount = _convertFromPUSD(pusdAmount, preferredInfo.decimals);
@@ -325,8 +381,8 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
 
         for (uint256 i = 0; i < tokenCount; i++) {
             address token = tokenList[i];
-            TokenInfo memory info = supportedTokens[token];
-            if (info.status == TokenStatus.REMOVED) continue;
+            PUSDTypes.TokenInfo memory info = supportedTokens[token];
+            if (info.status == PUSDTypes.TokenStatus.REMOVED) continue;
 
             uint256 balance = _getAvailableLiquidity(token);
             uint256 balanceInPUSD = _normalizeDecimalsToPUSD(balance, info.decimals);
@@ -347,7 +403,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             if (availableLiquidity[i] == 0) continue;
 
             address token = tokenList[i];
-            TokenInfo memory info = supportedTokens[token];
+            PUSDTypes.TokenInfo memory info = supportedTokens[token];
 
             // Calculate this token's share (proportional to its liquidity)
             uint256 tokenSharePUSD = (pusdAmount * availableLiquidity[i]) / totalLiquidityPUSD;
@@ -383,7 +439,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             require(maxLiquidity >= remainingPUSD, "PUSDManager: unable to fully redeem PUSD");
 
             address token = tokenList[maxLiquidityIndex];
-            TokenInfo memory info = supportedTokens[token];
+            PUSDTypes.TokenInfo memory info = supportedTokens[token];
             uint256 tokenAmount = _convertFromPUSD(remainingPUSD, info.decimals);
             _executeRedeem(token, remainingPUSD, tokenAmount, false, baseFee);
         }
@@ -392,7 +448,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
     function _hasEmergencyTokens() internal view returns (bool) {
         for (uint256 i = 0; i < tokenCount; i++) {
             address token = tokenList[i];
-            if (supportedTokens[token].status == TokenStatus.EMERGENCY_REDEEM) {
+            if (supportedTokens[token].status == PUSDTypes.TokenStatus.EMERGENCY_REDEEM) {
                 uint256 balance = _getAvailableLiquidity(token);
                 if (balance > 0) {
                     return true;
@@ -407,7 +463,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         uint256 totalLiquidityPUSD = 0;
         uint256[] memory availableLiquidity = new uint256[](tokenCount);
 
-        TokenInfo memory preferredInfo = supportedTokens[preferredAsset];
+        PUSDTypes.TokenInfo memory preferredInfo = supportedTokens[preferredAsset];
         require(preferredInfo.exists, "PUSDManager: preferred asset not added");
 
         uint256 preferredBalance = _getAvailableLiquidity(preferredAsset);
@@ -423,9 +479,9 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             if (i == preferredIndex) continue;
 
             address token = tokenList[i];
-            TokenInfo memory info = supportedTokens[token];
+            PUSDTypes.TokenInfo memory info = supportedTokens[token];
 
-            if (info.status == TokenStatus.EMERGENCY_REDEEM) {
+            if (info.status == PUSDTypes.TokenStatus.EMERGENCY_REDEEM) {
                 uint256 balance = _getAvailableLiquidity(token);
                 uint256 balanceInPUSD = _normalizeDecimalsToPUSD(balance, info.decimals);
                 availableLiquidity[i] = balanceInPUSD;
@@ -445,7 +501,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             if (availableLiquidity[i] == 0) continue;
 
             address token = tokenList[i];
-            TokenInfo memory info = supportedTokens[token];
+            PUSDTypes.TokenInfo memory info = supportedTokens[token];
 
             uint256 tokenSharePUSD = (pusdAmount * availableLiquidity[i]) / totalLiquidityPUSD;
 
@@ -479,7 +535,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
             require(maxLiquidity >= remainingPUSD, "PUSDManager: unable to fully redeem PUSD");
 
             address token = tokenList[maxLiquidityIndex];
-            TokenInfo memory info = supportedTokens[token];
+            PUSDTypes.TokenInfo memory info = supportedTokens[token];
             uint256 tokenAmount = _convertFromPUSD(remainingPUSD, info.decimals);
             _executeRedeem(token, remainingPUSD, tokenAmount, false, baseFee);
         }
@@ -549,7 +605,7 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         }
 
         // Calculate token's liquidity as percentage of total
-        TokenInfo memory tokenInfo = supportedTokens[token];
+        PUSDTypes.TokenInfo memory tokenInfo = supportedTokens[token];
         uint256 tokenBalance = _getAvailableLiquidity(token);
         uint256 tokenBalanceInPUSD = _normalizeDecimalsToPUSD(tokenBalance, tokenInfo.decimals);
 
@@ -557,8 +613,8 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         uint256 totalLiquidityPUSD = 0;
         for (uint256 i = 0; i < tokenCount; i++) {
             address t = tokenList[i];
-            TokenInfo memory info = supportedTokens[t];
-            if (info.status == TokenStatus.REMOVED) continue;
+            PUSDTypes.TokenInfo memory info = supportedTokens[t];
+            if (info.status == PUSDTypes.TokenStatus.REMOVED) continue;
 
             uint256 balance = _getAvailableLiquidity(t);
             totalLiquidityPUSD += _normalizeDecimalsToPUSD(balance, info.decimals);
@@ -591,91 +647,65 @@ contract PUSDManager is Initializable, AccessControlUpgradeable, UUPSUpgradeable
         }
     }
 
+    /// @inheritdoc IPUSDManager
     function getSupportedTokensCount() external view returns (uint256) {
         return tokenCount;
     }
 
+    /// @inheritdoc IPUSDManager
     function getSupportedTokenAt(uint256 index) external view returns (address) {
         require(index < tokenCount, "PUSDManager: index out of bounds");
         return tokenList[index];
     }
 
+    /// @inheritdoc IPUSDManager
     function isTokenSupported(address token) external view returns (bool) {
-        TokenStatus status = supportedTokens[token].status;
-        return
-            status == TokenStatus.ENABLED || status == TokenStatus.REDEEM_ONLY || status == TokenStatus.EMERGENCY_REDEEM;
+        PUSDTypes.TokenStatus status = supportedTokens[token].status;
+        return status == PUSDTypes.TokenStatus.ENABLED || status == PUSDTypes.TokenStatus.REDEEM_ONLY
+            || status == PUSDTypes.TokenStatus.EMERGENCY_REDEEM;
     }
 
-    function getTokenStatus(address token) external view returns (TokenStatus) {
+    /// @inheritdoc IPUSDManager
+    function getTokenStatus(address token) external view returns (PUSDTypes.TokenStatus) {
         return supportedTokens[token].status;
     }
 
-    function getTokenInfo(address token) external view returns (TokenInfo memory) {
+    /// @inheritdoc IPUSDManager
+    function getTokenInfo(address token) external view returns (PUSDTypes.TokenInfo memory) {
         return supportedTokens[token];
     }
 
-    /**
-     * @notice Get accrued fees for a token (not yet swept)
-     * @param token The token address
-     * @return Amount of redemption fees accumulated
-     */
+    /// @inheritdoc IPUSDManager
     function getAccruedFees(address token) external view returns (uint256) {
         return accruedFees[token];
     }
 
-    /**
-     * @notice Get accrued haircut for a token (not yet swept)
-     * @param token The token address
-     * @return Amount of deposit haircut accumulated
-     */
+    /// @inheritdoc IPUSDManager
     function getAccruedHaircut(address token) external view returns (uint256) {
         return accruedHaircut[token];
     }
 
-    /**
-     * @notice Get total accrued surplus (fees + haircut) for a token
-     * @param token The token address
-     * @return Total surplus that can be swept
-     */
+    /// @inheritdoc IPUSDManager
     function getAccruedSurplus(address token) external view returns (uint256) {
         return accruedFees[token] + accruedHaircut[token];
     }
 
-    /**
-     * @notice Get total fees swept to treasury for a token
-     * @param token The token address
-     * @return Total redemption fees swept historically
-     */
+    /// @inheritdoc IPUSDManager
     function getSweptFees(address token) external view returns (uint256) {
         return sweptFees[token];
     }
 
-    /**
-     * @notice Get total haircut swept to treasury for a token
-     * @param token The token address
-     * @return Total deposit haircut swept historically
-     */
+    /// @inheritdoc IPUSDManager
     function getSweptHaircut(address token) external view returns (uint256) {
         return sweptHaircut[token];
     }
 
-    /**
-     * @notice Get total surplus swept to treasury for a token
-     * @param token The token address
-     * @return Total surplus (fees + haircut) swept historically
-     */
+    /// @inheritdoc IPUSDManager
     function getTotalSwept(address token) external view returns (uint256) {
         return sweptFees[token] + sweptHaircut[token];
     }
 
-    /**
-     * @notice Get comprehensive surplus breakdown for a token
-     * @param token The token address
-     * @return accruedFee Current accrued redemption fees
-     * @return accruedHaircutAmount Current accrued deposit haircut
-     * @return sweptFee Total redemption fees swept historically
-     * @return sweptHaircutAmount Total deposit haircut swept historically
-     */
+    /// @inheritdoc IPUSDManager
     function getSurplusBreakdown(address token)
         external
         view
